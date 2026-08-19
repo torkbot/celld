@@ -23,6 +23,18 @@ use std::time::{Duration, Instant};
 
 const REMOTE_ABORT_TTL: Duration = Duration::from_secs(600);
 
+#[cfg(test)]
+#[derive(Debug)]
+struct BoundEgressDurabilityTestHook {
+    observed: tokio::sync::mpsc::UnboundedSender<(String, u64)>,
+    release: Arc<tokio::sync::Notify>,
+    enabled: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+static BOUND_EGRESS_DURABILITY_TEST_HOOK: std::sync::OnceLock<BoundEgressDurabilityTestHook> =
+    std::sync::OnceLock::new();
+
 fn prune_remote_aborts(aborts: &mut HashMap<js::RequestId, Instant>) {
     aborts.retain(|_, created| created.elapsed() < REMOTE_ABORT_TTL);
 }
@@ -34,6 +46,7 @@ struct StatelessRuntime {
 
 struct CellHandle {
     epoch: u64,
+    bound_egress_authorized: bool,
     startup_us: u64,
     tx: mpsc::Sender<CellJob>,
     stopped: tokio::sync::oneshot::Receiver<()>,
@@ -261,12 +274,12 @@ impl RuntimeManager {
         let primary_classes = worker.do_classes.clone();
         let default_do_class =
             (worker.do_classes.len() == 1).then(|| Arc::from(worker.do_classes[0].as_str()));
-        let config = Arc::new(
-            WorkerConfig::new(worker)
-                .with_services(services)
-                .with_asset_binding(asset_binding)
-                .with_loader(loader_binding),
-        );
+        let config = WorkerConfig::new(worker)
+            .with_services(services)
+            .with_asset_binding(asset_binding)
+            .with_loader(loader_binding);
+        config.validate_env_namespace()?;
+        let config = Arc::new(config);
         let stateless =
             StatelessRuntime::start(config.clone(), workers, node.clone(), region.clone())?;
         let mut service_pools = HashMap::from([(primary_script, stateless.clone())]);
@@ -279,11 +292,11 @@ impl RuntimeManager {
         for target in cohosted {
             let script = target.options.script_name.clone();
             let target_classes = target.options.do_classes.clone();
-            let config = Arc::new(
-                WorkerConfig::new(target.options)
-                    .with_services(target.services)
-                    .with_asset_binding(target.asset_binding),
-            );
+            let config = WorkerConfig::new(target.options)
+                .with_services(target.services)
+                .with_asset_binding(target.asset_binding);
+            config.validate_env_namespace()?;
+            let config = Arc::new(config);
             let pool = StatelessRuntime::start(
                 config.clone(),
                 target.workers,
@@ -524,9 +537,76 @@ impl RuntimeManager {
         epoch: u64,
         position: u64,
     ) -> anyhow::Result<u64> {
+        #[cfg(test)]
+        if let Some(hook) = BOUND_EGRESS_DURABILITY_TEST_HOOK.get() {
+            if hook.enabled.load(Ordering::Acquire) {
+                let _ = hook.observed.send((cell.to_string(), position));
+                hook.release.notified().await;
+            }
+        }
         match &self.replication {
             Some(replication) => replication.await_durable(cell, epoch, position).await,
             None => Ok(position),
+        }
+    }
+
+    /// Gate and issue one host-owned named HTTP request. The request carries a
+    /// one-shot active actor authority captured inside the Cell isolate. We
+    /// prove any preceding write durable, then revalidate the exact published
+    /// residency epoch immediately before consuming the network send.
+    pub async fn issue_bound_http(
+        &self,
+        request: crate::egress::BoundHttpRequest,
+    ) -> anyhow::Result<HttpResponse> {
+        let cell = request.authority.scope.clone();
+        let epoch = request.authority.epoch;
+        self.require_published_epoch(&cell, epoch)?;
+        if let Some(position) = request.write_position {
+            self.await_durable(&cell, epoch, position).await?;
+        }
+        js::drain_arm_gates(&cell)
+            .await
+            .map_err(|error| anyhow!(error))?;
+        let prepared = request.prepare()?;
+        let issued = self.handoff_bound_http(&cell, epoch, prepared)?;
+        issued.resolve().await
+    }
+
+    fn handoff_bound_http(
+        &self,
+        cell: &str,
+        epoch: u64,
+        prepared: crate::egress::PreparedBoundHttpRequest,
+    ) -> anyhow::Result<crate::egress::IssuedBoundHttpRequest> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        Self::validate_published_epoch(&cells, cell, epoch)?;
+        // `cells` stays locked through handoff, serializing this point with
+        // synchronous decision-core revocation of the same residency epoch.
+        let issued = prepared.handoff();
+        drop(cells);
+        issued
+    }
+
+    fn require_published_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let cells = self.cells.lock().expect("cell registry poisoned");
+        Self::validate_published_epoch(&cells, cell, epoch)
+    }
+
+    fn validate_published_epoch(
+        cells: &CellRegistry,
+        cell: &str,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        let authorized = cells
+            .published
+            .get(cell)
+            .is_some_and(|handle| handle.epoch == epoch && handle.bound_egress_authorized);
+        if authorized {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "named HTTP egress authority is not published at epoch {epoch}: {cell}"
+            ))
         }
     }
 
@@ -583,6 +663,7 @@ impl RuntimeManager {
                 cell.clone(),
                 CellHandle {
                     epoch,
+                    bound_egress_authorized: false,
                     startup_us: 0,
                     tx: thread_tx,
                     stopped: stopped_rx,
@@ -625,10 +706,11 @@ impl RuntimeManager {
         {
             return Err(anyhow!("no started cell runtime for {cell} epoch {epoch}"));
         }
-        let handle = cells
+        let mut handle = cells
             .starting
             .remove(cell)
             .expect("checked started runtime");
+        handle.bound_egress_authorized = true;
         let startup_us = handle.startup_us;
         if let Some(replaced) = cells.published.insert(cell.to_string(), handle) {
             let _ = replaced.tx.send(CellJob::Shutdown);
@@ -785,6 +867,22 @@ impl RuntimeManager {
             .published
             .get(cell)
             .map(|handle| handle.epoch)
+    }
+
+    /// Revoke bound egress synchronously when the decision core emits its stop
+    /// effect. The isolate may take longer to shut down, but it cannot use that
+    /// teardown window as residency authority.
+    pub fn revoke_bound_egress_authority(&self, cell: &str, epoch: u64) {
+        if let Some(handle) = self
+            .cells
+            .lock()
+            .expect("cell registry poisoned")
+            .published
+            .get_mut(cell)
+            .filter(|handle| handle.epoch == epoch)
+        {
+            handle.bound_egress_authorized = false;
+        }
     }
 
     pub fn alarm(&self, cell: &str) -> Option<i64> {
@@ -1180,7 +1278,7 @@ fn run_cell(
     }
     storage::watch_alarm(&cell, next_alarm_ms);
     alarm_observer(cell.clone(), storage::get_alarm(&cell));
-    let mut worker = match Worker::load_config(config, std::slice::from_ref(&cell)) {
+    let mut worker = match Worker::load_cell_config(config, cell.clone(), startup_timing.epoch) {
         Ok(worker) => worker,
         Err(error) => {
             startup_timing.emit("error", "worker_load");
@@ -1352,4 +1450,689 @@ fn run_cell(
 
 fn path_text(path: &Path) -> &str {
     path.to_str().expect("celld data path must be UTF-8")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::egress::{AUDIENCE_HEADER, CELL_HEADER, REQUEST_ID_HEADER};
+    use crate::js::Compat;
+    use futures_util::StreamExt as _;
+    use http_body_util::Full;
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+    use std::sync::atomic::AtomicBool;
+
+    struct RestoreOutputGate(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreOutputGate {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("CELLD_OUTPUT_GATE", value),
+                None => std::env::remove_var("CELLD_OUTPUT_GATE"),
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    struct CapturedRequest {
+        target: String,
+        headers: Vec<(String, String)>,
+    }
+
+    fn request(path: &str) -> RuntimeFetch {
+        RuntimeFetch {
+            url: format!("https://worker.invalid{path}"),
+            method: "GET".into(),
+            body: Vec::new(),
+            headers: Vec::new(),
+            request_id: Some(js::next_request_id()),
+        }
+    }
+
+    async fn response_text(mut response: HttpResponse) -> String {
+        if let Some(mut stream) = response.stream.take() {
+            while let Some(chunk) = stream.next().await {
+                response.body.extend(chunk.expect("response stream chunk"));
+            }
+        }
+        String::from_utf8(response.body).expect("UTF-8 test response")
+    }
+
+    fn header_values<'a>(request: &'a CapturedRequest, name: &str) -> Vec<&'a str> {
+        request
+            .headers
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+            .collect()
+    }
+
+    fn restricted_worker_config(ai_binding: Option<&str>) -> WorkerConfig {
+        let metadata = serde_json::json!({
+            "bindings": [],
+            "celld_egress": {
+                "http": [{
+                    "binding": "CONTROL",
+                    "origin": "https://example.com",
+                    "audience": "control-v1",
+                }],
+            },
+        });
+        let egress =
+            crate::egress::from_manifest(&metadata, &[crate::egress::FEATURE.to_string()]).unwrap();
+        WorkerConfig::new(WorkerConfigOptions {
+            src: "export default { fetch() { return new Response('ok'); } };".into(),
+            script_name: "collision-test".into(),
+            do_classes: Vec::new(),
+            bindings: Vec::new(),
+            r2_bindings: Vec::new(),
+            ai_binding: ai_binding.map(str::to_string),
+            vars: Vec::new(),
+            node: "test-node".into(),
+            text: Vec::new(),
+            compat: Compat::default(),
+            egress,
+        })
+    }
+
+    #[test]
+    fn restricted_egress_rejects_host_derived_env_collisions() {
+        assert!(restricted_worker_config(Some("CONTROL"))
+            .validate_env_namespace()
+            .is_err());
+        assert!(restricted_worker_config(None)
+            .with_asset_binding(Some("CONTROL".into()))
+            .validate_env_namespace()
+            .is_err());
+        assert!(restricted_worker_config(None)
+            .with_loader(Some("CONTROL".into()))
+            .validate_env_namespace()
+            .is_err());
+        assert!(restricted_worker_config(None)
+            .validate_env_namespace()
+            .is_ok());
+    }
+
+    async fn start_cell(runtime: &RuntimeManager, scope: &str) {
+        runtime
+            .restore_cell(
+                scope,
+                &celld_logic::RestoreSpec {
+                    epoch: 1,
+                    fresh: true,
+                    took_over: false,
+                },
+            )
+            .await
+            .expect("restore test Cell");
+        runtime
+            .start_cell(scope.to_string(), 1, true)
+            .await
+            .expect("start test Cell");
+        runtime.publish_cell(scope, 1).expect("publish test Cell");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn named_http_egress_is_host_bound_and_gated() {
+        let _restore_output_gate = RestoreOutputGate(std::env::var_os("CELLD_OUTPUT_GATE"));
+        std::env::set_var("CELLD_OUTPUT_GATE", "0");
+        assert_eq!(std::env::var("CELLD_OUTPUT_GATE").as_deref(), Ok("0"));
+
+        let redirect_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind redirect receiver");
+        let redirect_target = format!("http://{}", redirect_listener.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind capability receiver");
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let (captured_tx, mut captured_rx) = tokio::sync::mpsc::unbounded_channel();
+        let redirect_location = format!("{redirect_target}/must-not-receive");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let captured_tx = captured_tx.clone();
+                let redirect_location = redirect_location.clone();
+                tokio::spawn(async move {
+                    let service = service_fn(move |request: Request<hyper::body::Incoming>| {
+                        let captured_tx = captured_tx.clone();
+                        let redirect_location = redirect_location.clone();
+                        async move {
+                            let captured = CapturedRequest {
+                                target: request
+                                    .uri()
+                                    .path_and_query()
+                                    .map_or("/".to_string(), ToString::to_string),
+                                headers: request
+                                    .headers()
+                                    .iter()
+                                    .map(|(name, value)| {
+                                        (
+                                            name.as_str().to_string(),
+                                            value.to_str().unwrap_or_default().to_string(),
+                                        )
+                                    })
+                                    .collect(),
+                            };
+                            let redirect = captured.target.starts_with("/redirect");
+                            let transport_error = captured.target.starts_with("/transport-error");
+                            let _ = captured_tx.send(captured);
+                            if transport_error {
+                                return Err(std::io::Error::other(
+                                    "intentional bound transport failure",
+                                ));
+                            }
+                            let response = if redirect {
+                                Response::builder()
+                                    .status(StatusCode::FOUND)
+                                    .header("location", redirect_location)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap()
+                            } else {
+                                Response::new(Full::new(Bytes::from_static(b"receiver-ok")))
+                            };
+                            Ok::<_, std::io::Error>(response)
+                        }
+                    });
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let worker_source = r#"
+          export class Cell {
+            constructor(state, env) { this.state = state; this.env = env; }
+            async fetch(request) {
+              const url = new URL(request.url);
+              if (url.pathname === "/bound") {
+                const marker = url.searchParams.get("marker") || "none";
+                await this.state.storage.put("prior-write", marker);
+                const response = await this.env.CONTROL.fetch(
+                  `/capture?marker=${encodeURIComponent(marker)}`,
+                  {
+                    method: "POST",
+                    body: marker,
+                    headers: [
+                      ["X-CELLD-CELL", "spoofed-cell"],
+                      ["x-celld-AUDIENCE", "spoofed-audience"],
+                      ["X-Celld-Request-Id", "spoofed-request"],
+                      ["x-worker-header", "ordinary"],
+                    ],
+                  },
+                );
+                return new Response(await response.text(), { status: response.status });
+              }
+              if (url.pathname === "/redirect") {
+                const response = await this.env.CONTROL.fetch("/redirect");
+                return new Response("redirect", { status: response.status });
+              }
+              if (url.pathname === "/transport-error") {
+                try { await this.env.CONTROL.fetch("/transport-error?worker-chosen"); }
+                catch (error) { return new Response(String(error)); }
+                return new Response("transport failure unexpectedly succeeded", { status: 500 });
+              }
+              if (url.pathname === "/sql-spoof") {
+                const blocked = (query) => {
+                  try {
+                    this.state.storage.sql.exec(query).toArray();
+                    return false;
+                  } catch {
+                    return true;
+                  }
+                };
+                this.state.storage.sql.exec(
+                  "CREATE TABLE IF NOT EXISTS attacker_input(value TEXT)",
+                );
+                const direct = [
+                  "SELECT actor_name FROM cell_metadata",
+                  "INSERT INTO cell_metadata(scope, actor_name) VALUES('forged', 'forged-cell')",
+                  "REPLACE INTO cell_metadata(scope, actor_name) VALUES('forged', 'forged-cell')",
+                  "UPDATE cell_metadata SET actor_name='forged-cell'",
+                  "DELETE FROM cell_metadata",
+                  "DROP TABLE cell_metadata",
+                  "ALTER TABLE cell_metadata RENAME TO stolen_metadata",
+                  "PRAGMA table_info(cell_metadata)",
+                ].map(blocked);
+                const viewBlocked = blocked(
+                  "CREATE VIEW stolen_names AS SELECT actor_name FROM cell_metadata",
+                ) || blocked("SELECT * FROM stolen_names");
+                const triggerBlocked = blocked(
+                  "CREATE TRIGGER forge_name AFTER INSERT ON attacker_input " +
+                  "BEGIN UPDATE cell_metadata SET actor_name='forged-cell'; END",
+                ) || blocked("INSERT INTO attacker_input(value) VALUES('fire')");
+                const response = await this.env.CONTROL.fetch("/capture?marker=sql-spoof");
+                return new Response(JSON.stringify({ direct, viewBlocked, triggerBlocked }), {
+                  headers: { "content-type": "application/json" },
+                });
+              }
+              if (url.pathname === "/malformed-native") {
+                try {
+                  await __bound_http("CONTROL", "/capture?marker=native", "POST", {}, "[]");
+                } catch (error) {
+                  return new Response(String(error));
+                }
+                return new Response("malformed native body unexpectedly accepted", { status: 500 });
+              }
+              if (url.pathname === "/absolute") {
+                try { await this.env.CONTROL.fetch("http://attacker.invalid/path"); }
+                catch (error) { return new Response(String(error)); }
+                return new Response("absolute target unexpectedly accepted", { status: 500 });
+              }
+              if (url.pathname === "/ambient-http") {
+                try { await fetch("__ORIGIN__/ambient"); }
+                catch (error) { return new Response(String(error)); }
+                return new Response("ambient HTTP unexpectedly accepted", { status: 500 });
+              }
+              if (url.pathname === "/ambient-ws-fetch") {
+                try { await fetch("__ORIGIN__/ambient-ws", { headers: { Upgrade: "websocket" } }); }
+                catch (error) { return new Response(String(error)); }
+                return new Response("ambient WebSocket fetch unexpectedly accepted", { status: 500 });
+              }
+              if (url.pathname === "/ambient-ws-constructor") {
+                try { new WebSocket("__WS_ORIGIN__/ambient-ws"); }
+                catch (error) { return new Response(String(error)); }
+                return new Response("ambient WebSocket constructor unexpectedly accepted", { status: 500 });
+              }
+              return new Response("not found", { status: 404 });
+            }
+          }
+          export default {
+            async fetch(_request, env) {
+              return await env.CONTROL.fetch("/stateless");
+            },
+          };
+        "#
+        .replace("__ORIGIN__", &origin)
+        .replace("__WS_ORIGIN__", &origin.replacen("http://", "ws://", 1));
+        let metadata = serde_json::json!({
+            "bindings": [{
+                "type": "durable_object_namespace",
+                "name": "CELLS",
+                "class_name": "Cell",
+            }],
+            "celld_egress": {
+                "http": [{
+                    "binding": "CONTROL",
+                    "origin": origin,
+                    "audience": "habitat-control-v1",
+                }],
+            },
+        });
+        let egress = crate::egress::from_manifest(&metadata, &[crate::egress::FEATURE.to_string()])
+            .expect("valid restricted egress");
+        let data_dir = std::env::temp_dir().join(format!(
+            "celld-egress-test-{}",
+            js::request_id_string(js::next_request_id())
+        ));
+        let runtime = RuntimeManager::start(RuntimeOptions {
+            worker: WorkerConfigOptions {
+                src: worker_source,
+                script_name: "egress-test".into(),
+                do_classes: vec!["Cell".into()],
+                bindings: vec![("CELLS".into(), "Cell".into())],
+                r2_bindings: Vec::new(),
+                ai_binding: None,
+                vars: Vec::new(),
+                node: "test-node".into(),
+                text: Vec::new(),
+                compat: Compat::default(),
+                egress,
+            },
+            services: Vec::new(),
+            asset_binding: None,
+            loader_binding: None,
+            cohosted: Vec::new(),
+            workers: 1,
+            data_dir,
+            replication: None,
+            wake: None,
+            alarm_observer: Arc::new(|_, _| {}),
+            node: "test-node".into(),
+            region: "test-region".into(),
+        })
+        .expect("start runtime");
+        let (bound_tx, mut bound_rx) = tokio::sync::mpsc::unbounded_channel();
+        js::set_bound_http_tx(bound_tx);
+        let dispatch_runtime = runtime.clone();
+        tokio::spawn(async move {
+            while let Some(call) = bound_rx.recv().await {
+                let runtime = dispatch_runtime.clone();
+                tokio::spawn(async move {
+                    let result = runtime.issue_bound_http(call.request).await;
+                    let _ = call.reply.send(result);
+                });
+            }
+        });
+
+        let name_a = "11111111-1111-4111-8111-111111111111";
+        let name_b = "22222222-2222-4222-8222-222222222222";
+        let name_c = "33333333-3333-4333-8333-333333333333";
+        let scope_a = js::actor_scope_for_name("egress-test", "Cell", name_a);
+        let scope_b = js::actor_scope_for_name("egress-test", "Cell", name_b);
+        let scope_c = js::actor_scope_for_name("egress-test", "Cell", name_c);
+        start_cell(&runtime, &scope_a).await;
+        start_cell(&runtime, &scope_b).await;
+        start_cell(&runtime, &scope_c).await;
+
+        let unassociated_crossing = runtime
+            .fetch_cell(
+                scope_c,
+                Some(name_b.into()),
+                request("/bound?marker=unassociated-crossing"),
+                None,
+            )
+            .await;
+        let unassociated_crossing = match unassociated_crossing {
+            Ok(_) => panic!("one scope established another Cell's name"),
+            Err(error) => error,
+        };
+        assert!(format!("{unassociated_crossing:#}").contains("does not match"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let (gate_tx, mut gate_rx) = tokio::sync::mpsc::unbounded_channel();
+        let gate_release = Arc::new(tokio::sync::Notify::new());
+        BOUND_EGRESS_DURABILITY_TEST_HOOK
+            .set(BoundEgressDurabilityTestHook {
+                observed: gate_tx,
+                release: gate_release.clone(),
+                enabled: AtomicBool::new(true),
+            })
+            .expect("install one bound-egress test gate");
+        let gated_runtime = runtime.clone();
+        let gated_scope = scope_a.clone();
+        let gated = tokio::spawn(async move {
+            gated_runtime
+                .fetch_cell(
+                    gated_scope,
+                    Some(name_a.into()),
+                    request("/bound?marker=gated"),
+                    None,
+                )
+                .await
+        });
+        let (gated_cell, position) = tokio::time::timeout(Duration::from_secs(5), gate_rx.recv())
+            .await
+            .expect("bound egress reached durability gate")
+            .expect("gate observation");
+        assert_eq!(gated_cell, scope_a);
+        assert!(position > 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+        BOUND_EGRESS_DURABILITY_TEST_HOOK
+            .get()
+            .unwrap()
+            .enabled
+            .store(false, Ordering::Release);
+        gate_release.notify_one();
+        let gated_response = gated.await.unwrap().expect("gated bound request");
+        assert_eq!(response_text(gated_response).await, "receiver-ok");
+        let gated_capture = captured_rx.recv().await.expect("gated receiver call");
+        assert_eq!(gated_capture.target, "/capture?marker=gated");
+
+        BOUND_EGRESS_DURABILITY_TEST_HOOK
+            .get()
+            .unwrap()
+            .enabled
+            .store(true, Ordering::Release);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let cancelled_runtime = runtime.clone();
+        let cancelled_scope = scope_a.clone();
+        let cancelled = tokio::spawn(async move {
+            cancelled_runtime
+                .fetch_cell(
+                    cancelled_scope,
+                    Some(name_a.into()),
+                    request("/bound?marker=cancelled"),
+                    Some(cancel_rx),
+                )
+                .await
+        });
+        let (cancelled_cell, _) = tokio::time::timeout(Duration::from_secs(5), gate_rx.recv())
+            .await
+            .expect("cancelled egress reached durability gate")
+            .expect("cancelled gate observation");
+        assert_eq!(cancelled_cell, scope_a);
+        cancel_tx.send(()).expect("cancel active actor event");
+        let cancelled_result = cancelled.await.expect("cancelled fetch task");
+        let cancelled_error = match cancelled_result {
+            Ok(_) => panic!("cancelled actor request succeeded"),
+            Err(error) => error,
+        };
+        assert!(format!("{cancelled_error:#}").contains("client has disconnected"));
+        BOUND_EGRESS_DURABILITY_TEST_HOOK
+            .get()
+            .unwrap()
+            .enabled
+            .store(false, Ordering::Release);
+        gate_release.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let call_a = runtime.fetch_cell(
+            scope_a.clone(),
+            Some(name_a.into()),
+            request("/bound?marker=a"),
+            None,
+        );
+        let call_b = runtime.fetch_cell(
+            scope_b.clone(),
+            Some(name_b.into()),
+            request("/bound?marker=b"),
+            None,
+        );
+        let (response_a, response_b) = tokio::join!(call_a, call_b);
+        assert_eq!(
+            response_text(response_a.expect("Cell A request")).await,
+            "receiver-ok"
+        );
+        assert_eq!(
+            response_text(response_b.expect("Cell B request")).await,
+            "receiver-ok"
+        );
+        let mut captures = [
+            captured_rx.recv().await.expect("first concurrent call"),
+            captured_rx.recv().await.expect("second concurrent call"),
+        ];
+        captures.sort_by(|left, right| left.target.cmp(&right.target));
+        for (capture, expected_name) in captures.iter().zip([name_a, name_b]) {
+            assert_eq!(header_values(capture, CELL_HEADER), vec![expected_name]);
+            assert_eq!(
+                header_values(capture, AUDIENCE_HEADER),
+                vec!["habitat-control-v1"]
+            );
+            let request_ids = header_values(capture, REQUEST_ID_HEADER);
+            assert_eq!(request_ids.len(), 1);
+            assert_eq!(request_ids[0].len(), 32);
+            assert!(request_ids[0]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+            assert_eq!(header_values(capture, "x-worker-header"), vec!["ordinary"]);
+        }
+        assert_ne!(
+            header_values(&captures[0], REQUEST_ID_HEADER),
+            header_values(&captures[1], REQUEST_ID_HEADER)
+        );
+
+        let transport_error = runtime
+            .fetch_cell(
+                scope_a.clone(),
+                Some(name_a.into()),
+                request("/transport-error"),
+                None,
+            )
+            .await
+            .expect("transport error dispatch");
+        let transport_error_text = response_text(transport_error).await;
+        assert!(transport_error_text.contains("named HTTP egress failed"));
+        assert!(!transport_error_text.contains(&origin));
+        let transport_capture = captured_rx
+            .recv()
+            .await
+            .expect("transport failure receiver call");
+        assert_eq!(transport_capture.target, "/transport-error?worker-chosen");
+
+        let crossed = runtime
+            .fetch_cell(
+                scope_a.clone(),
+                Some(name_b.into()),
+                request("/bound?marker=crossed"),
+                None,
+            )
+            .await;
+        let crossed = match crossed {
+            Ok(_) => panic!("one scope claimed another persisted name"),
+            Err(error) => error,
+        };
+        assert!(format!("{crossed:#}").contains("actor name"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let sql_spoof = runtime
+            .fetch_cell(
+                scope_a.clone(),
+                Some(name_a.into()),
+                request("/sql-spoof"),
+                None,
+            )
+            .await
+            .expect("SQL spoof attempts dispatch");
+        let sql_result: serde_json::Value =
+            serde_json::from_str(&response_text(sql_spoof).await).expect("SQL spoof result JSON");
+        assert_eq!(
+            sql_result["direct"],
+            serde_json::json!([true, true, true, true, true, true, true, true])
+        );
+        assert_eq!(sql_result["viewBlocked"], true);
+        assert_eq!(sql_result["triggerBlocked"], true);
+        let sql_capture = captured_rx.recv().await.expect("SQL spoof receiver call");
+        assert_eq!(sql_capture.target, "/capture?marker=sql-spoof");
+        assert_eq!(header_values(&sql_capture, CELL_HEADER), vec![name_a]);
+
+        let malformed_native = runtime
+            .fetch_cell(
+                scope_a.clone(),
+                Some(name_a.into()),
+                request("/malformed-native"),
+                None,
+            )
+            .await
+            .expect("malformed native call dispatch");
+        let malformed_text = response_text(malformed_native).await;
+        assert!(
+            malformed_text.contains("body must be a Uint8Array"),
+            "unexpected malformed native result: {malformed_text}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let unnamed = format!("Cell:{}", "0".repeat(64));
+        start_cell(&runtime, &unnamed).await;
+        let unnamed_error = runtime
+            .fetch_cell(unnamed, None, request("/bound?marker=unnamed"), None)
+            .await;
+        let unnamed_error = match unnamed_error {
+            Ok(_) => panic!("unique-ID Cell got named egress"),
+            Err(error) => error,
+        };
+        assert!(format!("{unnamed_error:#}").contains("idFromName"));
+
+        let stateless_error = runtime
+            .fetch_worker(
+                "https://worker.invalid/stateless".into(),
+                "GET".into(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+        let stateless_error = match stateless_error {
+            Ok(_) => panic!("stateless Worker got named egress"),
+            Err(error) => error,
+        };
+        assert!(format!("{stateless_error:#}").contains("active Durable Object event"));
+
+        for path in [
+            "/absolute",
+            "/ambient-http",
+            "/ambient-ws-fetch",
+            "/ambient-ws-constructor",
+        ] {
+            let response = runtime
+                .fetch_cell(scope_a.clone(), Some(name_a.into()), request(path), None)
+                .await
+                .unwrap_or_else(|error| panic!("{path} dispatch: {error:#}"));
+            let text = response_text(response).await;
+            assert!(
+                text.contains("origin-relative") || text.contains("not permitted"),
+                "unexpected {path} result: {text}"
+            );
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+
+        let redirect = runtime
+            .fetch_cell(
+                scope_a.clone(),
+                Some(name_a.into()),
+                request("/redirect"),
+                None,
+            )
+            .await
+            .expect("manual redirect response");
+        assert_eq!(redirect.status, StatusCode::FOUND.as_u16());
+        let redirect_capture = captured_rx.recv().await.expect("redirect source call");
+        assert_eq!(redirect_capture.target, "/redirect");
+        assert_eq!(header_values(&redirect_capture, CELL_HEADER), vec![name_a]);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), redirect_listener.accept())
+                .await
+                .is_err()
+        );
+
+        runtime.revoke_bound_egress_authority(&scope_a, 1);
+        let revoked = runtime
+            .fetch_cell(
+                scope_a,
+                Some(name_a.into()),
+                request("/bound?marker=revoked"),
+                None,
+            )
+            .await;
+        let revoked = match revoked {
+            Ok(_) => panic!("revoked residency issued bound egress"),
+            Err(error) => error,
+        };
+        assert!(format!("{revoked:#}").contains("named HTTP egress failed"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), captured_rx.recv())
+                .await
+                .is_err()
+        );
+    }
 }

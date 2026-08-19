@@ -37,6 +37,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "assets",
     "services",
     "vars",
+    crate::egress::CONFIG_KEY,
 ];
 
 const MAX_ASSET_FILES: usize = 20_000;
@@ -120,6 +121,7 @@ struct Project {
     metadata: Value,
     do_classes: Vec<String>,
     sqlite_classes: Vec<String>,
+    restricted_egress: bool,
 }
 
 struct ProjectAssets {
@@ -197,7 +199,8 @@ impl Built {
     /// `env.NAME (Class)` against the resource it resolves to, the way
     /// Wrangler renders it.
     fn bindings(&self) -> Vec<(String, String)> {
-        self.manifest
+        let mut rendered: Vec<_> = self
+            .manifest
             .raw_metadata
             .get("bindings")
             .and_then(Value::as_array)
@@ -239,7 +242,26 @@ impl Built {
                     _ => None,
                 }
             })
-            .collect()
+            .collect();
+        rendered.extend(
+            self.manifest
+                .raw_metadata
+                .get(crate::egress::CONFIG_KEY)
+                .and_then(|value| value.get("http"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|binding| {
+                    let name = binding.get("binding")?.as_str()?;
+                    let origin = binding.get("origin")?.as_str()?;
+                    let audience = binding.get("audience")?.as_str()?;
+                    Some((
+                        format!("env.{name} (Cell HTTP)"),
+                        format!("{origin} [audience={audience}]"),
+                    ))
+                }),
+        );
+        rendered
     }
 }
 
@@ -312,10 +334,15 @@ pub fn build(options: &Options) -> anyhow::Result<Built> {
             })
             .collect(),
         assets: asset_reference,
-        required_features: if built_assets.is_some() {
-            vec!["assets-v1".to_string()]
-        } else {
-            Vec::new()
+        required_features: {
+            let mut features = Vec::new();
+            if built_assets.is_some() {
+                features.push(crate::protocol::ASSETS_FEATURE.to_string());
+            }
+            if project.restricted_egress {
+                features.push(crate::egress::FEATURE.to_string());
+            }
+            features
         },
         raw_metadata: project.metadata,
     };
@@ -620,6 +647,21 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
             json!({ "new_sqlite_classes": sqlite_classes }),
         );
     }
+    let restricted_egress = match object.get(crate::egress::CONFIG_KEY) {
+        None => false,
+        Some(_) if main.is_none() => {
+            bail!("an asset-only project cannot declare celld_egress")
+        }
+        Some(value) => {
+            metadata.insert(
+                crate::egress::CONFIG_KEY.into(),
+                crate::egress::normalize_config(value)?,
+            );
+            let raw_metadata = Value::Object(metadata.clone());
+            crate::egress::from_manifest(&raw_metadata, &[crate::egress::FEATURE.to_string()])?;
+            true
+        }
+    };
 
     Ok(Project {
         script_name,
@@ -628,6 +670,7 @@ fn read_project(path: &Path, root: &Path) -> anyhow::Result<Project> {
         metadata: Value::Object(metadata),
         do_classes,
         sqlite_classes,
+        restricted_egress,
     })
 }
 

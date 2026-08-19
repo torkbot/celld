@@ -115,6 +115,12 @@ pub fn set_do_call_tx(tx: tokio::sync::mpsc::UnboundedSender<DoCallReq>) {
     let _ = DO_CALL_TX.set(tx);
 }
 
+static BOUND_HTTP_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<crate::egress::BoundHttpCall>> =
+    OnceLock::new();
+pub fn set_bound_http_tx(tx: tokio::sync::mpsc::UnboundedSender<crate::egress::BoundHttpCall>) {
+    let _ = BOUND_HTTP_TX.set(tx);
+}
+
 /// Hand a Durable Object call to the dispatcher. Public HTTP ingress uses the
 /// same queue a Worker's `env.NAME.get(id).fetch()` does, so both resolve
 /// ownership, forward, and redispatch by one policy rather than two.
@@ -999,6 +1005,7 @@ where
         let mut published_this_turn = false;
         if !request_cancelled && take_request_cancellation(request_id) {
             request_cancelled = true;
+            revoke_active_actor_event(tc, actor_scope);
             if let Some(id) = request_id {
                 let _ = abort_incoming_request(tc, id);
             }
@@ -1052,6 +1059,7 @@ where
             }
             if output.is_none() && !request_cancelled && take_request_cancellation(request_id) {
                 request_cancelled = true;
+                revoke_active_actor_event(tc, actor_scope);
                 if let Some(id) = request_id {
                     let _ = abort_incoming_request(tc, id);
                 }
@@ -1524,6 +1532,8 @@ fn call_fire_alarm(
     retry: i64,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> std::result::Result<(), AlarmRunError> {
+    let _actor_event =
+        ActiveActorEventGuard::enter(tc, scope).map_err(AlarmRunError::infrastructure)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__fireAlarm").unwrap();
@@ -1590,6 +1600,7 @@ fn call_dispatch_to(
     request: FetchRequest<'_>,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<HttpResponse> {
+    let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchTo").unwrap();
@@ -1651,6 +1662,7 @@ fn call_dispatch_rpc(
     args: RpcData,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<RpcData> {
+    let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__dispatchRpc").unwrap();
@@ -1683,6 +1695,7 @@ fn call_dispatch_ws(
     data: WsIn,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<WsDispatch> {
+    let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let (key, data) = match data {
@@ -1744,6 +1757,7 @@ fn call_dispatch_ws_open(
     protocol: &str,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<()> {
+    let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__wsOpen").unwrap();
@@ -1774,6 +1788,7 @@ fn call_dispatch_ws_closed(
     was_clean: bool,
     rx: &std::sync::mpsc::Receiver<CellJob>,
 ) -> Result<()> {
+    let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
     let context = tc.get_current_context();
     let global = context.global(tc);
     let key = v8::String::new(tc, "__wsClosed").unwrap();
@@ -1893,6 +1908,7 @@ pub struct WorkerConfig {
     loader_binding: Option<String>,
     /// Ambient outbound authority. Loaded workers may be denied.
     egress: EgressPolicy,
+    outbound_http: Vec<crate::egress::OutboundHttpBinding>,
     /// Extra `env` values a loaded worker was handed, as a JSON object string
     /// merged onto its `env`. Loader-only; empty for normal workers.
     loader_env: Option<String>,
@@ -1912,6 +1928,7 @@ pub struct WorkerConfigOptions {
     pub node: String,
     pub text: Vec<(String, String)>,
     pub compat: Compat,
+    pub egress: crate::egress::DeploymentEgress,
 }
 
 impl WorkerConfig {
@@ -1927,7 +1944,14 @@ impl WorkerConfig {
             node,
             text,
             compat,
+            egress,
         } = options;
+        let ambient_egress = if egress.is_restricted() {
+            EgressPolicy::Deny
+        } else {
+            EgressPolicy::Allow
+        };
+        let outbound_http = egress.http_bindings().to_vec();
         Self {
             src,
             script_name,
@@ -1942,7 +1966,8 @@ impl WorkerConfig {
             services: Vec::new(),
             asset_binding: None,
             loader_binding: None,
-            egress: EgressPolicy::Allow,
+            egress: ambient_egress,
+            outbound_http,
             loader_env: None,
             loader_modules: Vec::new(),
         }
@@ -1981,6 +2006,51 @@ impl WorkerConfig {
     pub fn with_asset_binding(mut self, binding: Option<String>) -> Self {
         self.asset_binding = binding;
         self
+    }
+
+    /// Validate the final host-visible `env` namespace after runtime bindings
+    /// (assets, Worker Loader, and environment-derived AI) have been added.
+    /// Manifest validation alone cannot see those names.
+    pub fn validate_env_namespace(&self) -> Result<()> {
+        fn insert<'a>(
+            names: &mut HashMap<&'a str, &'static str>,
+            name: &'a str,
+            kind: &'static str,
+        ) -> Result<()> {
+            if let Some(previous) = names.insert(name, kind) {
+                return Err(anyhow!(
+                    "Worker env binding {name:?} is duplicated by {previous} and {kind}"
+                ));
+            }
+            Ok(())
+        }
+
+        let mut names = HashMap::new();
+        for (name, _) in &self.bindings {
+            insert(&mut names, name, "Durable Object namespace")?;
+        }
+        for name in &self.r2_bindings {
+            insert(&mut names, name, "R2 binding")?;
+        }
+        if let Some(name) = self.ai_binding.as_deref() {
+            insert(&mut names, name, "AI binding")?;
+        }
+        for (name, _, _) in &self.services {
+            insert(&mut names, name, "service binding")?;
+        }
+        for binding in &self.outbound_http {
+            insert(&mut names, binding.binding(), "named HTTP egress binding")?;
+        }
+        for (name, _) in &self.vars {
+            insert(&mut names, name, "plain-text binding")?;
+        }
+        if let Some(name) = self.asset_binding.as_deref() {
+            insert(&mut names, name, "assets binding")?;
+        }
+        if let Some(name) = self.loader_binding.as_deref() {
+            insert(&mut names, name, "Worker Loader binding")?;
+        }
+        Ok(())
     }
 }
 
@@ -2040,6 +2110,95 @@ struct ActorRuntimeState {
     pending_puts: std::sync::Mutex<PendingPuts>,
     worker_exit_requested: AtomicBool,
     egress: EgressPolicy,
+    outbound_http: HashMap<String, crate::egress::OutboundHttpBinding>,
+    resident: Option<ResidentCell>,
+    active_actor_events: Mutex<Vec<ActiveActorEvent>>,
+}
+
+#[derive(Clone)]
+struct ResidentCell {
+    scope: String,
+    epoch: u64,
+}
+
+struct ActiveActorEvent {
+    scope: String,
+    writes_before: Option<u64>,
+    lease: Arc<crate::egress::ActiveEventLease>,
+}
+
+struct ActiveActorEventGuard {
+    state: Arc<ActorRuntimeState>,
+    scope: String,
+    active: bool,
+}
+
+impl ActiveActorEventGuard {
+    fn enter(scope: &mut v8::PinScope, actor_scope: &str) -> Result<Self> {
+        let state = actor_runtime_state(scope);
+        if state.outbound_http.is_empty() {
+            return Ok(Self {
+                state,
+                scope: actor_scope.to_string(),
+                active: false,
+            });
+        }
+        let resident = state
+            .resident
+            .as_ref()
+            .ok_or_else(|| anyhow!("named HTTP egress requires a resident Cell isolate"))?;
+        if resident.scope != actor_scope {
+            return Err(anyhow!("actor event scope does not match resident Cell"));
+        }
+        state
+            .active_actor_events
+            .lock()
+            .unwrap()
+            .push(ActiveActorEvent {
+                scope: actor_scope.to_string(),
+                writes_before: storage::write_position(actor_scope),
+                lease: Arc::new(crate::egress::ActiveEventLease::new()),
+            });
+        Ok(Self {
+            state,
+            scope: actor_scope.to_string(),
+            active: true,
+        })
+    }
+}
+
+impl Drop for ActiveActorEventGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let event = self
+            .state
+            .active_actor_events
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("active actor event stack underflow");
+        assert_eq!(event.scope, self.scope, "active actor event stack crossed");
+        event.lease.revoke();
+    }
+}
+
+fn revoke_active_actor_event(scope: &mut v8::PinScope, actor_scope: Option<&str>) {
+    let Some(actor_scope) = actor_scope else {
+        return;
+    };
+    let state = actor_runtime_state(scope);
+    let lease = state
+        .active_actor_events
+        .lock()
+        .unwrap()
+        .last()
+        .filter(|event| event.scope == actor_scope)
+        .map(|event| event.lease.clone());
+    if let Some(lease) = lease {
+        lease.revoke();
+    }
 }
 
 struct ExecutionTermination {
@@ -2155,14 +2314,34 @@ impl Worker {
     #[cfg(test)]
     pub fn load(options: WorkerConfigOptions, owned: &[String]) -> Result<Worker> {
         let config = Arc::new(WorkerConfig::new(options));
-        Self::load_config(config, owned)
+        let resident = match owned {
+            [scope] => Some(ResidentCell {
+                scope: scope.clone(),
+                epoch: 1,
+            }),
+            _ => None,
+        };
+        Self::load_config_owned(config, Arc::from(owned.to_vec()), resident)
     }
 
     pub fn load_config(config: Arc<WorkerConfig>, owned: &[String]) -> Result<Worker> {
-        Self::load_config_owned(config, Arc::from(owned.to_vec()))
+        Self::load_config_owned(config, Arc::from(owned.to_vec()), None)
     }
 
-    fn load_config_owned(config: Arc<WorkerConfig>, owned: Arc<[String]>) -> Result<Worker> {
+    pub fn load_cell_config(
+        config: Arc<WorkerConfig>,
+        scope: String,
+        epoch: u64,
+    ) -> Result<Worker> {
+        let owned: Arc<[String]> = Arc::from(vec![scope.clone()]);
+        Self::load_config_owned(config, owned, Some(ResidentCell { scope, epoch }))
+    }
+
+    fn load_config_owned(
+        config: Arc<WorkerConfig>,
+        owned: Arc<[String]>,
+        resident: Option<ResidentCell>,
+    ) -> Result<Worker> {
         let src = config.src.as_str();
         let script_name = config.script_name.as_str();
         let do_classes = config.do_classes.as_slice();
@@ -2177,6 +2356,12 @@ impl Worker {
         let heap_limit_state = Arc::new(HeapLimitState::default());
         let runtime_state = Arc::new(ActorRuntimeState {
             egress: config.egress,
+            outbound_http: config
+                .outbound_http
+                .iter()
+                .map(|binding| (binding.binding().to_string(), binding.clone()))
+                .collect(),
+            resident,
             ..Default::default()
         });
         let heap_limit_state_ptr =
@@ -2324,8 +2509,9 @@ impl Worker {
         }
         let config = self.config.clone();
         let owned = self.owned.clone();
+        let resident = self.runtime_state.resident.clone();
         drop(self.inner.take());
-        let replacement = Self::load_config_owned(config, owned)
+        let replacement = Self::load_config_owned(config, owned, resident)
             .map_err(|error| anyhow!("reload after process.exit: {error:#}"))?;
         self.inner = replacement.inner;
         Ok(())
@@ -2384,6 +2570,13 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
+        let _actor_event = match ActiveActorEventGuard::enter(tc, scope) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let global = context.global(tc);
         let key = v8::String::new(tc, "__dispatchTo").unwrap();
         let f: v8::Local<v8::Function> = match global
@@ -2464,6 +2657,7 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
+        let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
         let global = context.global(tc);
         let key = v8::String::new(tc, "__dispatchRpc").unwrap();
         let f: v8::Local<v8::Function> = global
@@ -2591,6 +2785,7 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
+        let _actor_event = ActiveActorEventGuard::enter(tc, scope)?;
         let global = context.global(tc);
         let key = v8::String::new(tc, "__wsClosed").unwrap();
         let f: v8::Local<v8::Function> = global
@@ -2924,6 +3119,7 @@ fn install_ops(scope: &mut v8::PinScope, context: v8::Local<v8::Context>) {
         "__sc_encode" => op_sc_encode,
         "__sc_decode" => op_sc_decode,
         "__op_fetch" => op_fetch,
+        "__bound_http" => op_bound_http,
         "__asset_fetch" => op_asset_fetch,
         "__http_stream_read" => op_http_stream_read,
         "__http_stream_cancel" => op_http_stream_cancel,
@@ -3275,6 +3471,7 @@ fn op_loader_load(
             node: String::new(),
             text: Vec::new(),
             compat,
+            egress: crate::egress::DeploymentEgress::Ambient,
         })
         .with_egress(egress)
         .with_loader_env(loader_env)
@@ -3637,6 +3834,113 @@ fn op_rpc_call(
 
 /// Outbound `fetch` — the op behind the harness's `fetch()`. Resolves to a JSON
 /// `{status, body, headers}` string. Streaming is a later layer.
+fn op_bound_http(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let binding_name = args.get(0).to_rust_string_lossy(scope);
+    let target = args.get(1).to_rust_string_lossy(scope);
+    let method = args.get(2).to_rust_string_lossy(scope);
+    let body_value = args.get(3);
+    let Some(body) = body_value
+        .is_uint8_array()
+        .then(|| view_bytes(body_value))
+        .flatten()
+    else {
+        return loader_throw(scope, "named HTTP request body must be a Uint8Array");
+    };
+    let headers: Vec<(String, String)> =
+        match serde_json::from_str(&args.get(4).to_rust_string_lossy(scope)) {
+            Ok(headers) => headers,
+            Err(error) => {
+                return loader_throw(scope, &format!("invalid bound HTTP headers: {error}"));
+            }
+        };
+    let state = actor_runtime_state(scope);
+    let (actor_scope, writes_before, event_lease) = {
+        let events = state.active_actor_events.lock().unwrap();
+        let Some(event) = events.last() else {
+            return loader_throw(
+                scope,
+                "named HTTP egress requires an active Durable Object event",
+            );
+        };
+        (
+            event.scope.clone(),
+            event.writes_before,
+            event.lease.clone(),
+        )
+    };
+    let Some(resident) = state.resident.as_ref() else {
+        return loader_throw(
+            scope,
+            "named HTTP egress requires a resident Durable Object",
+        );
+    };
+    if resident.scope != actor_scope {
+        return loader_throw(scope, "active actor does not match resident Cell");
+    }
+    let name = match storage::get_actor_name(&actor_scope) {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            return loader_throw(
+                scope,
+                "named HTTP egress requires an idFromName Durable Object",
+            );
+        }
+        Err(error) => return loader_throw(scope, &format!("read actor name: {error}")),
+    };
+    let Some(binding) = state.outbound_http.get(&binding_name).cloned() else {
+        return loader_throw(scope, "unknown named HTTP egress binding");
+    };
+    let current_write = storage::write_position(&actor_scope);
+    let write_position = match (writes_before, current_write) {
+        (Some(before), Some(after)) if after > before => Some(after),
+        (None, Some(after)) => Some(after),
+        _ => None,
+    };
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let sent = BOUND_HTTP_TX.get().is_some_and(|sender| {
+        sender
+            .send(crate::egress::BoundHttpCall {
+                request: crate::egress::BoundHttpRequest {
+                    authority: crate::egress::ActiveCellAuthority {
+                        scope: actor_scope,
+                        epoch: resident.epoch,
+                        name,
+                    },
+                    binding,
+                    target,
+                    method,
+                    body,
+                    headers,
+                    write_position,
+                    event_lease,
+                },
+                reply: reply_tx,
+            })
+            .is_ok()
+    });
+    let id = asyncrt::enqueue(async move {
+        if !sent {
+            return Err("no named HTTP egress channel".into());
+        }
+        match reply_rx.await {
+            Ok(Ok(response)) => Ok(encode_http_response(response, false)),
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    error = %format_args!("{error:#}"),
+                    "named HTTP egress failed"
+                );
+                Err("named HTTP egress failed".into())
+            }
+            Err(error) => Err(format!("named HTTP egress dropped: {error}")),
+        }
+    });
+    rv.set(promise_for(scope, id));
+}
+
 fn op_fetch(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -4097,6 +4401,15 @@ fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8; 32] {
         .into_bytes();
     id[16..].copy_from_slice(&digest[..16]);
     id
+}
+
+#[cfg(test)]
+pub(crate) fn actor_scope_for_name(script: &str, class: &str, name: &str) -> String {
+    let namespace_key = format!("cells:v1:{}:{script}:{class}", script.len());
+    format!(
+        "{class}:{}",
+        durable_object_id_hex(&durable_object_id_for_name(&namespace_key, name))
+    )
 }
 
 fn durable_object_id_hex(bytes: &[u8; 32]) -> String {
@@ -6832,6 +7145,13 @@ fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
             lines.push_str(&format!(
                 "e[{:?}] = __makeServiceBinding({:?}, {});\n",
                 binding, script, entrypoint
+            ));
+        }
+        for binding in &config.outbound_http {
+            let name = binding.binding();
+            lines.push_str(&format!(
+                "Object.defineProperty(e, {:?}, {{ value: __makeBoundHttpBinding({:?}), enumerable: true }});\n",
+                name, name
             ));
         }
         for (name, value) in vars {

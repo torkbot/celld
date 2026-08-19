@@ -1690,6 +1690,9 @@ impl Actor {
                     }
                 }
                 self.published.remove(&cell);
+                if let Some(runtime) = &self.runtime {
+                    runtime.revoke_bound_egress_authority(&cell, epoch);
+                }
                 if let Some(runtime) = self.runtime.clone() {
                     in_flight.push(Box::pin(async move {
                         runtime
@@ -3879,6 +3882,14 @@ async fn dispatch_service_call(app: AppHandle, call: SvcCallReq) {
     let _ = call.reply.send(response);
 }
 
+async fn dispatch_bound_http(app: AppHandle, call: celld::egress::BoundHttpCall) {
+    let response = match &app.runtime {
+        Some(runtime) => runtime.issue_bound_http(call.request).await,
+        None => Err(anyhow::anyhow!("no Worker runtime")),
+    };
+    let _ = call.reply.send(response);
+}
+
 async fn dispatch_service_rpc(app: AppHandle, call: SvcRpcReq) {
     let response = match &app.runtime {
         Some(runtime) => {
@@ -4705,6 +4716,7 @@ async fn async_main() -> anyhow::Result<()> {
                 node: node.clone(),
                 text: Vec::new(),
                 compat: Compat::default(),
+                egress: celld::egress::DeploymentEgress::Ambient,
             };
             let (ownership, peer_key, wake, wake_scan) = match settings.bucket.clone() {
                 Some(bucket) => {
@@ -4870,6 +4882,8 @@ async fn async_main() -> anyhow::Result<()> {
     celld::js::set_asset_call_tx(asset_call_tx);
     let (outbound_ws_tx, mut outbound_ws_rx) = mpsc::unbounded_channel();
     celld::js::set_outbound_ws_tx(outbound_ws_tx);
+    let (bound_http_tx, mut bound_http_rx) = mpsc::unbounded_channel();
+    celld::js::set_bound_http_tx(bound_http_tx);
     tokio::spawn(actor.run(rx));
 
     // The sampler is a plain ticker: it measures and posts, and decides
@@ -4970,7 +4984,7 @@ async fn async_main() -> anyhow::Result<()> {
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     let mut do_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut gate_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
-    let mut service_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
+    let mut host_calls: FuturesUnordered<DoCallFuture> = FuturesUnordered::new();
     let mut asset_calls: FuturesUnordered<AssetCallFuture> = FuturesUnordered::new();
     let mut websockets: FuturesUnordered<WebSocketFuture> = FuturesUnordered::new();
     let mut cache_prunes: FuturesUnordered<CachePruneFuture> = FuturesUnordered::new();
@@ -5018,15 +5032,21 @@ async fn async_main() -> anyhow::Result<()> {
                 let Some(call) = call else {
                     anyhow::bail!("service call channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
+                host_calls.push(Box::pin(dispatch_service_call(app.clone(), call)));
             }
             call = service_rpc_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("service RPC channel closed");
                 };
-                service_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
+                host_calls.push(Box::pin(dispatch_service_rpc(app.clone(), call)));
             }
-            Some(()) = service_calls.next(), if !service_calls.is_empty() => {}
+            Some(()) = host_calls.next(), if !host_calls.is_empty() => {}
+            call = bound_http_rx.recv() => {
+                let Some(call) = call else {
+                    anyhow::bail!("named HTTP egress channel closed");
+                };
+                host_calls.push(Box::pin(dispatch_bound_http(app.clone(), call)));
+            }
             call = rpc_call_rx.recv() => {
                 let Some(call) = call else {
                     anyhow::bail!("Durable Object RPC channel closed");
