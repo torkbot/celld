@@ -158,8 +158,10 @@ fn schema(c: &Connection) -> anyhow::Result<()> {
 }
 
 fn is_reserved_sql_name(name: &str) -> bool {
-    name.get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
+    name.eq_ignore_ascii_case("cell_metadata")
+        || name
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("_cf_"))
 }
 
 fn valid_sql_boolean(value: &str) -> bool {
@@ -2022,36 +2024,40 @@ pub fn transaction<T>(
 /// must not remove it.
 pub fn set_actor_name(scope: &str, name: &str) -> anyhow::Result<()> {
     with(scope, |connection| -> anyhow::Result<()> {
-        connection.execute(
-            "INSERT INTO cell_metadata(scope, actor_name) VALUES(?1, ?2) \
-             ON CONFLICT(scope) DO NOTHING",
-            rusqlite::params![scope, name],
-        )?;
-        let stored: Option<String> = connection
-            .query_row(
-                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
-                [scope],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if stored.as_deref() != Some(name) {
-            anyhow::bail!("actor name conflicts with persisted identity for {scope}");
-        }
-        Ok(())
+        without_sql_authorizer(connection, || {
+            connection.execute(
+                "INSERT INTO cell_metadata(scope, actor_name) VALUES(?1, ?2) \
+                 ON CONFLICT(scope) DO NOTHING",
+                rusqlite::params![scope, name],
+            )?;
+            let stored: Option<String> = connection
+                .query_row(
+                    "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                    [scope],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if stored.as_deref() != Some(name) {
+                anyhow::bail!("actor name conflicts with persisted identity for {scope}");
+            }
+            Ok(())
+        })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }
 
 pub fn get_actor_name(scope: &str) -> anyhow::Result<Option<String>> {
     with(scope, |connection| {
-        connection
-            .query_row(
-                "SELECT actor_name FROM cell_metadata WHERE scope=?1",
-                [scope],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(Into::into)
+        without_sql_authorizer(connection, || {
+            connection
+                .query_row(
+                    "SELECT actor_name FROM cell_metadata WHERE scope=?1",
+                    [scope],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(Into::into)
+        })
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
 }

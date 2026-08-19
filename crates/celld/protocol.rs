@@ -7,6 +7,24 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::collections::BTreeMap;
 
+pub const ASSETS_FEATURE: &str = "assets-v1";
+pub const CELLD_EGRESS_FEATURE: &str = "celld-egress-v1";
+
+/// Validate the feature registry on the deployment bucket contract before a
+/// feature-specific loader interprets its own metadata.
+pub fn validate_required_features(features: &[String]) -> anyhow::Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for feature in features {
+        if !seen.insert(feature.as_str()) {
+            anyhow::bail!("deployment repeats required feature {feature:?}");
+        }
+        if !matches!(feature.as_str(), ASSETS_FEATURE | CELLD_EGRESS_FEATURE) {
+            anyhow::bail!("unsupported deployment feature: {feature}");
+        }
+    }
+    Ok(())
+}
+
 /// `deploy/<script>/<version>/manifest.json` — the normalized thing celld reads
 /// to know what to run. The script name is deployment identity, not a fleet
 /// selector: one fleet has one current application.

@@ -448,6 +448,38 @@ globalThis.__makeAssetsBinding = (script) => ({
     return response;
   },
 });
+globalThis.__makeBoundHttpBinding = (binding) => ({
+  async fetch(target, init) {
+    if (typeof target !== "string" || !target.startsWith("/") ||
+        target.startsWith("//") || target.includes("\\") ||
+        target.includes("#") || target.includes("\r") ||
+        target.includes("\n")) {
+      throw new TypeError(
+        "Named HTTP bindings accept one origin-relative path and query");
+    }
+    const req = new Request(`http://celld.invalid${target}`, init);
+    const body = ["GET", "HEAD"].includes(req.method)
+      ? new Uint8Array() : await req._consume();
+    const r = JSON.parse(await __bound_http(
+      binding,
+      target,
+      req.method,
+      body,
+      JSON.stringify(Array.from(req.headers)),
+    ));
+    const responseBody = r.streamId !== undefined
+      ? new CelldHttpBodyStream(r.streamId)
+      : r.body !== undefined
+        ? r.body
+        : Uint8Array.from(r.bodyBytes || []);
+    const response = new Response(
+      responseBody,
+      { status: r.status, headers: r.headers },
+    );
+    response.url = target;
+    return response;
+  },
+});
 // R2 is deliberately not implemented. The binding exists so a worker
 // that declares r2_buckets still loads, but every method fails loudly
 // instead of pretending to be a bucket.

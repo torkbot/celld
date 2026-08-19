@@ -12,6 +12,22 @@ clearly. We test the API contract with differential execution against the
 Cloudflare runtime. We test the coordination protocol with deterministic
 simulation. We test the full system with fault injection on live fleets.
 
+The celld-specific named HTTP egress contract cannot be differential against
+workerd. Its host-runtime test runs two named Cells concurrently through one
+binding and observes the receiver boundary. With `CELLD_OUTPUT_GATE=0`
+selected, the test withholds a fake replication durability acknowledgement
+and proves the bound send remains behind that prior-write gate. It also
+attempts every reserved-header spoof, exercises
+stateless and unnamed denial, rejects absolute targets, checks manual redirect
+behavior against a second origin, and proves restricted global HTTP and both
+outbound WebSocket forms fail while the named binding succeeds. It also tries
+to read and forge the persisted Cell name through direct SQL, schema changes,
+a view, and a trigger before proving the receiver still observes the original
+host-associated name. Separate configuration tests cover canonicalization,
+malformed records, duplicates, and manifest- plus host-derived `env`
+collisions; a send-boundary test makes active-event cancellation win before
+reqwest can receive the request.
+
 ## Conformance: two runtimes, one output
 
 We test the compatibility promise differentially. We run each Workers and

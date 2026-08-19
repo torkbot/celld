@@ -372,6 +372,7 @@ async fn load_worker_from_pointer(
         &get_string(bucket, &format!("{}/manifest.json", pointer.prefix)).await?,
     )
     .context("decode deployment manifest")?;
+    let egress = crate::egress::from_manifest(&manifest.raw_metadata, &manifest.required_features)?;
     let src = match manifest.main_module.as_deref() {
         Some(main) => get_string(bucket, &format!("{}/{main}", pointer.prefix)).await?,
         None if manifest.assets.is_some() => {
@@ -438,6 +439,7 @@ async fn load_worker_from_pointer(
             node,
             text,
             compat,
+            egress,
         },
         script_name,
         asset_binding,

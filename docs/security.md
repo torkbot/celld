@@ -40,3 +40,17 @@ the end users of your application, and it does not terminate public TLS.
 Put your own authentication and TLS in front of your ingress, keep the
 peers on networks that you trust, and keep the bucket credentials secret.
 See the [limitations](limitations.md) for the full alpha boundary.
+
+## Worker-to-service identity
+
+[Named Cell HTTP egress](egress.md) protects an external receiver from forged
+Worker identity headers: celld fixes the origin and audience and derives the
+active verified `idFromName()` identity outside JavaScript. This is host
+attestation against Worker code, not cryptographic proof against another
+trusted host process. A receiver must still authorize the audience and Cell,
+and must do so before interpreting Worker-supplied application responsibility
+headers. The initial single-host profile trusts celld and its peer services as
+one service TCB; containment of a compromised peer service is out of scope.
+The retained `idFromName()` association lives in host-owned `cell_metadata`;
+the Durable Object SQL authorizer denies Worker reads, writes, and schema paths
+to that table while Rust lifecycle code retains direct access.

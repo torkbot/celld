@@ -102,6 +102,11 @@ Wrangler config subset—including co-deployed or asset-only static
 assets—and writes those objects directly. Every node discovers owners and
 peers from bucket leases; there is no account or join service.
 
+A Worker can opt into [named Cell HTTP egress](docs/egress.md): deployment
+configuration fixes each binding's exact origin and audience, celld attaches
+the active verified Durable Object name at issuance, and ambient HTTP and
+outbound WebSockets are denied for that Worker.
+
 Peer HTTP does not terminate TLS. Put every advertised address on a trusted
 private network or an encrypted overlay such as WireGuard or Tailscale; do not
 publish the peer port directly. A literal public IP is rejected unless

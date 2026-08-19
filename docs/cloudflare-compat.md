@@ -23,6 +23,7 @@ gaps have marks below.
 | **Durable Objects** | The stateful core. SQLite storage, alarms, inbound hibernatable WebSockets, outbound `ws:`/`wss:` WebSocket clients (constructor and `fetch()` upgrade), one writer for each cell, names as addresses, RPC methods on stubs. |
 | **Static assets** | Immutable files, served from the fleet bucket: `assets.directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, plus `_headers` and `_redirects`. An asset-only project deploys without a Worker. |
 | **Worker Loader (Code Mode)** | Experimental. Bind a loader with `CELLD_WORKER_LOADER`. A Worker can then start sandboxed isolates at runtime. See [Dynamic Worker loading](#dynamic-worker-loading-code-mode). |
+| **Named Cell HTTP egress** | celld extension. A deployment fixes origin and audience per binding, receives a host-owned Cell envelope, and denies ambient HTTP/WebSockets. See [Named Cell HTTP egress](egress.md). |
 
 Planned: **D1** (a D1 database is a Durable Object with a SQL API; celld
 already has the hard part), **Workflows** (durable execution over cells
@@ -130,7 +131,8 @@ rather than reported as enabled, and celld accepts it without effect.
 and accepts `wrangler.jsonc` or `wrangler.json`, not `wrangler.toml`.
 The available config keys are `name`, `main`,
 `compatibility_date`, `compatibility_flags`, `durable_objects`,
-`migrations`, `assets`, `services`, and `vars`. An asset-only project can
+`migrations`, `assets`, `services`, `vars`, and the celld-specific
+[`celld_egress`](egress.md) capability profile. An asset-only project can
 omit `main`. celld refuses symlinks and special files in the asset
 directory, and `.assetsignore` still needs Wrangler. Each other key —
 `routes`, `kv_namespaces`, `triggers`, and the rest — stops the deploy
